@@ -178,7 +178,7 @@ def make():
 
 def ig(path, **data):
     data["access_token"] = os.environ["IG_TOKEN"]
-    r = requests.post(f"https://graph.instagram.com/{os.environ['IG_USER_ID']}/{path}",
+    r = requests.post(f"https://graph.facebook.com/v27.0/{os.environ['IG_USER_ID']}/{path}",
                       data=data, timeout=60)
     if not r.ok:
         raise SystemExit(f"Instagram error: {r.text}")
@@ -188,7 +188,7 @@ def ig(path, **data):
 def post_media(**data):
     cid = ig("media", **data)
     for _ in range(30):
-        status = requests.get(f"https://graph.instagram.com/{cid}", timeout=60, params={
+        status = requests.get(f"https://graph.facebook.com/v27.0/{cid}", timeout=60, params={
             "fields": "status_code", "access_token": os.environ["IG_TOKEN"]}).json()
         if status.get("status_code") == "FINISHED":
             return ig("media_publish", creation_id=cid)
