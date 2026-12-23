@@ -11,7 +11,7 @@ import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pydantic import BaseModel
 
-TEXT_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.8-flash"]  # free tier text quota with fallback
+TEXT_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.8-flash"]  # free tier text quota with fallback
 CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"  # Cloudflare Workers AI free tier
 OUT = Path("out")
 FONT = r"C:\Windows\Fonts\arialbd.ttf" if os.name == "nt" else "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -156,7 +156,7 @@ def render(art, size, label, color, date, hook, footer, path):
 def make():
     from google import genai
     from google.genai import types
-    client = genai.Client()  # reads GEMINI_API_KEY
+    client = genai.Client(http_options={"api_version": "v1beta"})  # reads GEMINI_API_KEY; v1beta enables JSON mode for all models
     OUT.mkdir(exist_ok=True)
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
     date = now.strftime("%d %b %Y")
