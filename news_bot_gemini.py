@@ -101,7 +101,7 @@ def generate_image_cf(prompt):
     r = requests.post(
         url,
         headers={"Authorization": f"Bearer {token}"},
-        json={"prompt": prompt, "num_steps": 6},
+        json={"prompt": prompt},
         timeout=90,
     )
     if not r.ok:
