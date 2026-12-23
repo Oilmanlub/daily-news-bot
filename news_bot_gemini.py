@@ -11,7 +11,7 @@ import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pydantic import BaseModel
 
-TEXT_MODEL = "gemini-2.5-flash"  # free tier text quota
+TEXT_MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.8-flash"]  # free tier text quota with fallback
 CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"  # Cloudflare Workers AI free tier
 OUT = Path("out")
 FONT = r"C:\Windows\Fonts\arialbd.ttf" if os.name == "nt" else "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -83,10 +83,21 @@ image_idea: a symbolic scene for story 1, with no real people, logos or text.
 
 RSS HEADLINES:
 {headlines}"""
-    r = client.models.generate_content(
-        model=TEXT_MODEL, contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json", response_schema=Post))
+    r = None
+    last_err = None
+    for model in TEXT_MODELS:
+        try:
+            r = client.models.generate_content(
+                model=model, contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json", response_schema=Post))
+            break
+        except Exception as e:
+            print(f"Model {model} failed: {e}")
+            last_err = e
+            time.sleep(3)
+    if r is None:
+        raise SystemExit(f"{edition}: all text models failed: {last_err}")
     post = Post.model_validate_json(r.text)
     links = list(dict.fromkeys(e["link"] for e in entries[:45]))
     if len(post.items) != 10 or not links:
