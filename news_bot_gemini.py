@@ -1,7 +1,8 @@
 """Daily India + World news -> Instagram feed + story.
 Usage: python news_bot.py make     (research, write, render into out/)
        python news_bot.py publish  (post out/ to Instagram)"""
-import io, json, os, sys, textwrap, time
+import base64, io, json, os, sys, textwrap, time
+import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -10,11 +11,26 @@ import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pydantic import BaseModel
 
-TEXT_MODEL = "gemini-3.8-flash"
-IMAGE_MODEL = "gemini-nano-banana-3"  # paid only
+TEXT_MODEL = "gemini-2.5-flash"  # free tier text quota
+CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"  # Cloudflare Workers AI free tier
 OUT = Path("out")
 FONT = r"C:\Windows\Fonts\arialbd.ttf" if os.name == "nt" else "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 EDITIONS = {"india": ("INDIA", "#FF9933"), "world": ("WORLD", "#2563EB")}
+RSS_FEEDS = {
+    "india": [
+        ("The Hindu", "https://www.thehindu.com/news/national/feeder/default.rss"),
+        ("The Hindu", "https://www.thehindu.com/business/feeder/default.rss"),
+        ("Indian Express", "https://indianexpress.com/section/india/feed/"),
+        ("LiveMint", "https://www.livemint.com/rss/news"),
+        ("NDTV", "https://feeds.feedburner.com/ndtvnews-india-news"),
+    ],
+    "world": [
+        ("BBC News", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+        ("Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml"),
+        ("The Hindu", "https://www.thehindu.com/news/international/feeder/default.rss"),
+        ("NPR", "https://feeds.npr.org/1004/rss.xml"),
+    ],
+}
 
 
 class Item(BaseModel):
@@ -31,27 +47,67 @@ class Post(BaseModel):
     image_idea: str
 
 
+def fetch_rss(edition_key):
+    hdr = {"User-Agent": "Mozilla/5.0"}
+    entries = []
+    for outlet, url in RSS_FEEDS[edition_key]:
+        try:
+            r = requests.get(url, headers=hdr, timeout=15)
+            root = ET.fromstring(r.content)
+            for it in root.findall(".//item")[:10]:
+                title = (it.findtext("title") or "").strip()
+                link = (it.findtext("link") or "").strip()
+                pub = (it.findtext("pubDate") or "").strip()
+                if title and link:
+                    entries.append({"outlet": outlet, "title": title, "link": link, "pubDate": pub})
+        except Exception as e:
+            print(f"RSS warn ({outlet}): {e}")
+    return entries
+
+
 def research(client, types, edition, today, avoid):
-    prompt = f"""Today is {today} (India time). Search the web and pick the top 10 {edition} news
-stories from the last 24 hours. Use only established outlets (India: The Hindu, Indian Express, PTI,
-NDTV, LiveMint; World: Reuters, AP, BBC, Al Jazeera). World means outside India.
+    edition_key = edition.lower()
+    entries = fetch_rss(edition_key)
+    if len(entries) < 10:
+        raise SystemExit(f"{edition}: only fetched {len(entries)} RSS items, not publishing")
+    headlines = "\n".join(f"- [{e['outlet']}] {e['title']} ({e['pubDate']}) | {e['link']}" for e in entries[:45])
+    prompt = f"""Today is {today} (India time). From the RSS headlines below, pick the top 10 {edition} news
+stories from the last 24 hours. World means outside India.
 Do not repeat these stories: {avoid}
-Never invent numbers, quotes or dates. Write like a sharp journalist talking to a smart friend:
-plain English, active voice, no hype words. hook: max 85 characters, about story 1.
-items: exactly 10; lead 3-5 words; sentence 18-26 words; source = outlet name.
+Never invent numbers, quotes or dates. Only use facts supported by the headlines below.
+Write like a sharp journalist talking to a smart friend:
+plain English, active voice, no hype words. hook: max 80 characters, about story 1.
+items: exactly 10; lead 3-5 words; sentence 18-26 words; source = outlet name from the list.
 question: one question about story 1. hashtags: exactly 5.
-image_idea: a symbolic scene for story 1, with no real people, logos or text."""
+image_idea: a symbolic scene for story 1, with no real people, logos or text.
+
+RSS HEADLINES:
+{headlines}"""
     r = client.models.generate_content(
         model=TEXT_MODEL, contents=prompt,
         config=types.GenerateContentConfig(
-            tools=[types.Tool(google_search=types.GoogleSearch())],
             response_mime_type="application/json", response_schema=Post))
     post = Post.model_validate_json(r.text)
-    meta = r.candidates[0].grounding_metadata
-    links = [c.web.uri for c in (meta and meta.grounding_chunks or []) if c.web]
+    links = list(dict.fromkeys(e["link"] for e in entries[:45]))
     if len(post.items) != 10 or not links:
-        raise SystemExit(f"{edition}: need 10 items and real search results, not publishing")
+        raise SystemExit(f"{edition}: need 10 items and real RSS links, not publishing")
     return post, links
+
+
+def generate_image_cf(prompt):
+    account_id = os.environ["CF_ACCOUNT_ID"]
+    token = os.environ["CF_API_TOKEN"]
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{CF_IMAGE_MODEL}"
+    r = requests.post(
+        url,
+        headers={"Authorization": f"Bearer {token}"},
+        json={"prompt": prompt, "num_steps": 6},
+        timeout=90,
+    )
+    if not r.ok:
+        raise SystemExit(f"Cloudflare AI error ({r.status_code}): {r.text}")
+    b64 = r.json()["result"]["image"]
+    return Image.open(io.BytesIO(base64.b64decode(b64)))
 
 
 def caption(post, label, date):
@@ -97,13 +153,10 @@ def make():
     for key, (label, color) in EDITIONS.items():
         post, links = research(client, types, label, date, avoid)
         avoid = [i.lead + ": " + i.sentence for i in post.items]
-        r = client.models.generate_content(
-            model=IMAGE_MODEL,
-            contents=f"Matte editorial illustration, dark charcoal mood, main subject centred in "
-                     f"the upper half, no text, no logos, no real people: {post.image_idea}",
-            config=types.GenerateContentConfig(image_config=types.ImageConfig(aspect_ratio="4:5")))
-        data = next(p.inline_data.data for p in r.candidates[0].content.parts if p.inline_data)
-        art = Image.open(io.BytesIO(data))
+        art = generate_image_cf(
+            f"Matte editorial illustration, dark charcoal mood, main subject centred in "
+            f"the upper half, uncluttered dark lower half, no text, no logos, no real people: {post.image_idea}"
+        )
         render(art, (1080, 1350), label, color, date, post.hook,
                "TOP 10 IN THE CAPTION", OUT / f"{key}_feed.jpg")
         render(art, (1080, 1920), label, color, date, post.hook,
