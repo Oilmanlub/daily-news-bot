@@ -1,15 +1,16 @@
 name: daily-news
 on:
-  schedule:
-    - cron: "30 2 * * *"   # 02:30 UTC = 8:00 AM IST
   workflow_dispatch:        # "Run workflow" button for testing
 permissions:
   contents: write
+concurrency: daily-news   # never two runs at once
 jobs:
   run:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}   # "Re-run jobs" must see the latest published.json
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -24,7 +25,7 @@ jobs:
           git config user.name news-bot
           git config user.email news-bot@users.noreply.github.com
           git add out
-          git commit -m "daily news"
+          git diff --cached --quiet || git commit -m "daily news"
           git push
       - name: Publish
         if: vars.PUBLISH == 'true'
@@ -32,3 +33,10 @@ jobs:
         env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
+      - name: Save publish record (also after a failed publish)
+        if: always() && vars.PUBLISH == 'true'
+        run: |
+          test -f out/published.json || exit 0
+          git add out/published.json
+          git diff --cached --quiet || git commit -m "publish record"
+          git push
