@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pydantic import BaseModel
 
 TEXT_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3.8-flash"]  # free tier text quota with fallback
+CHECK_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]  # strongest first
 CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"  # Cloudflare Workers AI free tier
 OUT = Path("out")
 PUBLISHED = OUT / "published.json"  # what already went to Instagram, so a rerun skips it
@@ -48,6 +49,36 @@ class Post(BaseModel):
     question: str
     hashtags: list[str]
     image_idea: str
+
+
+class Verdict(BaseModel):
+    supported: list[int]  # ids whose claim the source fully backs
+    hook_ok: bool
+
+
+def verify(client, types, post, entries):
+    """Second pass: ask a model which claims their own source really backs."""
+    claims = {}
+    for i in post.items:
+        if 0 <= i.id < len(entries):
+            claims.setdefault(i.id, f"ID {i.id}\nSOURCE: {entries[i.id]['title']} - {entries[i.id]['summary']}\n"
+                                    f"CLAIM: {i.lead}: {i.sentence}")
+    prompt = ("You are a strict fact checker. Compare each CLAIM only with its own SOURCE, not with what you know.\n"
+              "List an ID in supported only if every fact in the claim is stated by the source. Reject a claim that\n"
+              "reverses the outcome, or adds a number, date, name, cause, ranking or next step. When unsure, reject.\n"
+              f"hook_ok is true only if the HOOK is backed by the source of ID {post.items[0].id}.\n"
+              f"HOOK: {post.hook}\n\n" + "\n\n".join(claims.values()))
+    for model in CHECK_MODELS:
+        try:
+            r = client.models.generate_content(
+                model=model, contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json", response_schema=Verdict))
+            return Verdict.model_validate_json(r.text)
+        except Exception as e:
+            print(f"Fact check with {model} failed: {e}")
+            time.sleep(15)
+    raise ValueError("fact check unavailable, so nothing is approved")
 
 
 def is_recent(pub):
@@ -135,7 +166,13 @@ RSS ITEMS:
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json", response_schema=Post))
             post = Post.model_validate_json(r.text)
-            post.items = pick(post.items, entries)
+            verdict = verify(client, types, post, entries)
+            for i in post.items:
+                if i.id not in verdict.supported:
+                    print(f"Fact check rejected: {i.lead}: {i.sentence}")
+            if not verdict.hook_ok or post.items[0].id not in verdict.supported:
+                raise ValueError("fact check rejected the hook or story 1")
+            post.items = pick([i for i in post.items if i.id in verdict.supported], entries)
             text = caption(post, entries, edition, today)
             break
         except Exception as e:
