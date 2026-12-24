@@ -3,14 +3,14 @@ on:
   workflow_dispatch:        # "Run workflow" button for testing
 permissions:
   contents: write
-concurrency: daily-news   # never two runs at once
 jobs:
-  run:
+  make:
     runs-on: ubuntu-latest
+    concurrency: daily-news-make
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref_name }}   # "Re-run jobs" must see the latest published.json
+          ref: ${{ github.ref_name }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -26,17 +26,42 @@ jobs:
           git config user.email news-bot@users.noreply.github.com
           git add out
           git diff --cached --quiet || git commit -m "daily news"
+          git pull --rebase
           git push
+      - name: Show captions for review
+        run: sed 's/$/  /' out/*_caption.txt >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: make
+    if: vars.PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    concurrency:             # never two publishes at once
+      group: daily-news-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}   # includes any caption you edited before approving
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pillow requests pydantic
+      - name: Refuse to post old news
+        run: |
+          today="$(TZ=Asia/Kolkata date '+%d %b %Y')"
+          for f in out/*_caption.txt; do head -1 "$f" | grep -q "$today" || { echo "$f is not from $today"; exit 1; }; done
       - name: Publish
-        if: vars.PUBLISH == 'true'
         run: BASE_URL="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$(git rev-parse HEAD)/out" python news_bot_gemini.py publish
         env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
       - name: Save publish record (also after a failed publish)
-        if: always() && vars.PUBLISH == 'true'
+        if: always()
         run: |
           test -f out/published.json || exit 0
+          git config user.name news-bot
+          git config user.email news-bot@users.noreply.github.com
           git add out/published.json
           git diff --cached --quiet || git commit -m "publish record"
+          git pull --rebase
           git push
