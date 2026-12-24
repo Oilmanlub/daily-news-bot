@@ -13,7 +13,7 @@ import requests
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pydantic import BaseModel
 
-TEXT_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.8-flash"]  # free tier text quota with fallback
+TEXT_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3.8-flash"]  # free tier text quota with fallback
 CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"  # Cloudflare Workers AI free tier
 OUT = Path("out")
 PUBLISHED = OUT / "published.json"  # what already went to Instagram, so a rerun skips it
@@ -23,7 +23,7 @@ RSS_FEEDS = {
     "india": [
         ("The Hindu", "https://www.thehindu.com/news/national/feeder/default.rss"),
         ("The Hindu", "https://www.thehindu.com/business/feeder/default.rss"),
-        ("Indian Express", "https://indianexpress.com/section/india/feed/"),
+        ("Times of India", "https://timesofindia.indiatimes.com/rssfeeds/-2128936835.cms"),
         ("LiveMint", "https://www.livemint.com/rss/news"),
         ("NDTV", "https://feeds.feedburner.com/ndtvnews-india-news"),
     ],
@@ -88,14 +88,23 @@ def fetch_rss(edition_key):
     return [e for row in zip_longest(*by_outlet.values()) for e in row if e]
 
 
-def check(post, entries):
-    """Raise ValueError if the model's answer breaks a rule."""
-    ids = [i.id for i in post.items]
-    if len(ids) != 10 or len(set(ids)) != 10 or not all(0 <= n < len(entries) for n in ids):
-        raise ValueError("need 10 items with different, valid headline numbers")
-    outlets = [entries[n]["outlet"] for n in ids]
-    if max(outlets.count(o) for o in outlets) > 4:
-        raise ValueError("more than 4 stories from one outlet")
+def pick(items, entries):
+    """From the model's ranked list, keep the first 10 that fit the rules."""
+    chosen, used, count = [], set(), {}
+    for item in items:
+        if not 0 <= item.id < len(entries) or item.id in used:
+            continue
+        outlet = entries[item.id]["outlet"]
+        # 155 characters a story keeps the caption under Instagram's 2200
+        if count.get(outlet, 0) == 4 or len(item.lead) + len(item.sentence) > 155:
+            continue
+        chosen.append(item)
+        used.add(item.id)
+        count[outlet] = count.get(outlet, 0) + 1
+    # the hook, question and image are all about the first story, so it must survive
+    if len(chosen) < 10 or chosen[0] is not items[0]:
+        raise ValueError(f"only {len(chosen)} usable stories, or story 1 was rejected")
+    return chosen[:10]
 
 
 def research(client, types, edition, today, avoid):
@@ -104,15 +113,15 @@ def research(client, types, edition, today, avoid):
         raise SystemExit(f"{edition}: only {len(entries)} RSS items from the last 24 hours, not publishing")
     headlines = "\n".join(f"{n}. [{e['outlet']}] {e['title']} ({e['pubDate']}) - {e['summary']}"
                           for n, e in enumerate(entries))
-    prompt = f"""Today is {today} (India time). From the RSS items below, pick the top 10 {edition} news
-stories. World means outside India. At most 4 stories from any one outlet.
+    prompt = f"""Today is {today} (India time). From the RSS items below, rank the best 20 {edition} news
+stories, most important first. World means outside India. Spread them evenly across the outlets.
 Do not repeat these stories: {avoid}
 Never invent numbers, quotes, dates or rankings such as "first". Only state what that item's
 headline and summary say.
 Write like a sharp journalist talking to a smart friend:
 plain English, active voice, no hype words. hook: max 80 characters, about story 1.
-items: exactly 10; lead = a complete mini headline of 3-7 words that makes sense on its own;
-sentence 18-26 words; id = the number of the RSS item used.
+items: 20; lead = a complete mini headline of 3-7 words that makes sense on its own;
+sentence 14-18 words, under 110 characters; id = the number of the RSS item used.
 question: one question about story 1. hashtags: exactly 5.
 image_idea: a symbolic scene for story 1, with no real people, logos or text.
 
@@ -126,13 +135,13 @@ RSS ITEMS:
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json", response_schema=Post))
             post = Post.model_validate_json(r.text)
-            check(post, entries)
+            post.items = pick(post.items, entries)
             text = caption(post, entries, edition, today)
             break
         except Exception as e:
             print(f"Model {model} failed: {e}")
             last_err = e
-            time.sleep(3)
+            time.sleep(15)  # gives a busy (503) model time to recover
     else:
         raise SystemExit(f"{edition}: all text models failed: {last_err}")
     return post, text, [entries[i.id]["link"] for i in post.items]
