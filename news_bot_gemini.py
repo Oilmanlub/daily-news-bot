@@ -1,9 +1,11 @@
 """Daily India + World news -> Instagram feed + story.
 Usage: python news_bot.py make     (research, write, render into out/)
        python news_bot.py publish  (post out/ to Instagram)"""
-import base64, io, json, os, sys, textwrap, time
+import base64, html, io, json, os, re, sys, textwrap, time
 import xml.etree.ElementTree as ET
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from itertools import zip_longest
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -14,6 +16,7 @@ from pydantic import BaseModel
 TEXT_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-3.8-flash"]  # free tier text quota with fallback
 CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"  # Cloudflare Workers AI free tier
 OUT = Path("out")
+PUBLISHED = OUT / "published.json"  # what already went to Instagram, so a rerun skips it
 FONT = r"C:\Windows\Fonts\arialbd.ttf" if os.name == "nt" else "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 EDITIONS = {"india": ("INDIA", "#FF9933"), "world": ("WORLD", "#2563EB")}
 RSS_FEEDS = {
@@ -36,7 +39,7 @@ RSS_FEEDS = {
 class Item(BaseModel):
     lead: str
     sentence: str
-    source: str
+    id: int  # number of the RSS headline this story came from
 
 
 class Post(BaseModel):
@@ -47,62 +50,92 @@ class Post(BaseModel):
     image_idea: str
 
 
+def is_recent(pub):
+    try:
+        when = parsedate_to_datetime(pub)
+    except (TypeError, ValueError):
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - when <= timedelta(hours=24)
+
+
+def clean(text):
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", text or "")).split())
+
+
 def fetch_rss(edition_key):
     hdr = {"User-Agent": "Mozilla/5.0"}
-    entries = []
+    by_outlet = {}
     for outlet, url in RSS_FEEDS[edition_key]:
         try:
             r = requests.get(url, headers=hdr, timeout=15)
-            root = ET.fromstring(r.content)
-            for it in root.findall(".//item")[:10]:
-                title = (it.findtext("title") or "").strip()
+            r.raise_for_status()
+            items = ET.fromstring(r.content).findall(".//item")
+            found = []
+            for it in items:
+                title = clean(it.findtext("title"))
                 link = (it.findtext("link") or "").strip()
                 pub = (it.findtext("pubDate") or "").strip()
-                if title and link:
-                    entries.append({"outlet": outlet, "title": title, "link": link, "pubDate": pub})
+                if title and link and is_recent(pub):
+                    found.append({"outlet": outlet, "title": title, "link": link, "pubDate": pub,
+                                  "summary": clean(it.findtext("description"))[:300]})
+            print(f"RSS {outlet} {url}: {len(items)} items, {len(found[:10])} used")
+            by_outlet.setdefault(outlet, []).extend(found[:10])
         except Exception as e:
-            print(f"RSS warn ({outlet}): {e}")
-    return entries
+            print(f"RSS warn ({outlet} {url}): {e}")
+    # take one per outlet in turn, so the cap never cuts a whole outlet
+    return [e for row in zip_longest(*by_outlet.values()) for e in row if e]
+
+
+def check(post, entries):
+    """Raise ValueError if the model's answer breaks a rule."""
+    ids = [i.id for i in post.items]
+    if len(ids) != 10 or len(set(ids)) != 10 or not all(0 <= n < len(entries) for n in ids):
+        raise ValueError("need 10 items with different, valid headline numbers")
+    outlets = [entries[n]["outlet"] for n in ids]
+    if max(outlets.count(o) for o in outlets) > 4:
+        raise ValueError("more than 4 stories from one outlet")
 
 
 def research(client, types, edition, today, avoid):
-    edition_key = edition.lower()
-    entries = fetch_rss(edition_key)
+    entries = fetch_rss(edition.lower())[:45]
     if len(entries) < 10:
-        raise SystemExit(f"{edition}: only fetched {len(entries)} RSS items, not publishing")
-    headlines = "\n".join(f"- [{e['outlet']}] {e['title']} ({e['pubDate']}) | {e['link']}" for e in entries[:45])
-    prompt = f"""Today is {today} (India time). From the RSS headlines below, pick the top 10 {edition} news
-stories from the last 24 hours. World means outside India.
+        raise SystemExit(f"{edition}: only {len(entries)} RSS items from the last 24 hours, not publishing")
+    headlines = "\n".join(f"{n}. [{e['outlet']}] {e['title']} ({e['pubDate']}) - {e['summary']}"
+                          for n, e in enumerate(entries))
+    prompt = f"""Today is {today} (India time). From the RSS items below, pick the top 10 {edition} news
+stories. World means outside India. At most 4 stories from any one outlet.
 Do not repeat these stories: {avoid}
-Never invent numbers, quotes or dates. Only use facts supported by the headlines below.
+Never invent numbers, quotes, dates or rankings such as "first". Only state what that item's
+headline and summary say.
 Write like a sharp journalist talking to a smart friend:
 plain English, active voice, no hype words. hook: max 80 characters, about story 1.
-items: exactly 10; lead 3-5 words; sentence 18-26 words; source = outlet name from the list.
+items: exactly 10; lead = a complete mini headline of 3-7 words that makes sense on its own;
+sentence 18-26 words; id = the number of the RSS item used.
 question: one question about story 1. hashtags: exactly 5.
 image_idea: a symbolic scene for story 1, with no real people, logos or text.
 
-RSS HEADLINES:
+RSS ITEMS:
 {headlines}"""
-    r = None
     last_err = None
-    for model in TEXT_MODELS:
+    for model in TEXT_MODELS * 2:
         try:
             r = client.models.generate_content(
                 model=model, contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json", response_schema=Post))
+            post = Post.model_validate_json(r.text)
+            check(post, entries)
+            text = caption(post, entries, edition, today)
             break
         except Exception as e:
             print(f"Model {model} failed: {e}")
             last_err = e
             time.sleep(3)
-    if r is None:
+    else:
         raise SystemExit(f"{edition}: all text models failed: {last_err}")
-    post = Post.model_validate_json(r.text)
-    links = list(dict.fromkeys(e["link"] for e in entries[:45]))
-    if len(post.items) != 10 or not links:
-        raise SystemExit(f"{edition}: need 10 items and real RSS links, not publishing")
-    return post, links
+    return post, text, [entries[i.id]["link"] for i in post.items]
 
 
 def generate_image_cf(prompt):
@@ -121,16 +154,16 @@ def generate_image_cf(prompt):
     return Image.open(io.BytesIO(base64.b64decode(b64)))
 
 
-def caption(post, label, date):
+def caption(post, entries, label, date):
     lines = [f"[{label} EDITION | {date}]", post.hook, "",
              "10 stories you need to know today. 60-second read.", ""]
-    lines += [f"{n}. {i.lead}: {i.sentence} ({i.source})" for n, i in enumerate(post.items, 1)]
+    lines += [f"{n}. {i.lead}: {i.sentence} ({entries[i.id]['outlet']})" for n, i in enumerate(post.items, 1)]
     lines += ["", post.question, "Save this and send it to a friend who skips long articles.",
               "Image: AI illustration.", "",
               " ".join("#" + h.lstrip("#") for h in post.hashtags[:5])]
     text = "\n".join(lines)
     if len(text) > 2200:
-        raise SystemExit(f"{label}: caption is {len(text)} characters, Instagram allows 2200")
+        raise ValueError(f"{label}: caption is {len(text)} characters, Instagram allows 2200")
     return text
 
 
@@ -160,10 +193,22 @@ def make():
     OUT.mkdir(exist_ok=True)
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
     date = now.strftime("%d %b %Y")
-    avoid = []
+    sent = load_published()
+    started = {key for key, (label, _) in EDITIONS.items()
+               if any(s.startswith(f"[{label} EDITION | {date}]") for s in sent)}
+    avoid = []  # stories from the last captions: yesterday's, or today's if already posted
+    for key in EDITIONS:
+        path = OUT / f"{key}_caption.txt"
+        if path.exists():
+            old = path.read_text(encoding="utf-8")
+            if key in started or date not in old.splitlines()[0]:
+                avoid += re.findall(r"^\d+\. (.+)$", old, re.M)
     for key, (label, color) in EDITIONS.items():
-        post, links = research(client, types, label, date, avoid)
-        avoid = [i.lead + ": " + i.sentence for i in post.items]
+        if key in started:
+            print(f"{label}: already posted today, keeping the same files")
+            continue
+        post, text, links = research(client, types, label, date, avoid)
+        avoid += [i.lead + ": " + i.sentence for i in post.items]
         art = generate_image_cf(
             f"Matte editorial illustration, dark charcoal mood, main subject centred in "
             f"the upper half, uncluttered dark lower half, no text, no logos, no real people: {post.image_idea}"
@@ -172,7 +217,7 @@ def make():
                "TOP 10 IN THE CAPTION", OUT / f"{key}_feed.jpg")
         render(art, (1080, 1920), label, color, date, post.hook,
                "ALL 10 STORIES ON OUR FEED", OUT / f"{key}_story.jpg")
-        (OUT / f"{key}_caption.txt").write_text(caption(post, label, date), encoding="utf-8")
+        (OUT / f"{key}_caption.txt").write_text(text, encoding="utf-8")
         (OUT / f"{key}_sources.json").write_text(json.dumps(links, indent=2))
 
 
@@ -196,12 +241,22 @@ def post_media(**data):
     raise SystemExit(f"Instagram did not finish processing: {status}")
 
 
+def load_published():
+    return json.loads(PUBLISHED.read_text()) if PUBLISHED.exists() else []
+
+
 def publish():
     base = os.environ["BASE_URL"]  # public URL of the out/ folder
     for key in EDITIONS:
         text = (OUT / f"{key}_caption.txt").read_text(encoding="utf-8")
-        post_media(image_url=f"{base}/{key}_feed.jpg", caption=text)
-        post_media(image_url=f"{base}/{key}_story.jpg", media_type="STORIES")
+        for kind, data in (("feed", {"caption": text}), ("story", {"media_type": "STORIES"})):
+            mark = f"{text.splitlines()[0]} {kind}"
+            sent = load_published()
+            if mark in sent:
+                print(f"Already posted: {mark}")
+                continue
+            post_media(image_url=f"{base}/{key}_{kind}.jpg", **data)
+            PUBLISHED.write_text(json.dumps((sent + [mark])[-40:], indent=2))
 
 
 if __name__ == "__main__":
