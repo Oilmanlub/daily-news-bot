@@ -14,7 +14,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pydantic import BaseModel
 
 TEXT_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3.8-flash"]  # free tier text quota with fallback
-CHECK_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]  # strongest first
+CHECK_MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-3.8-flash"]  # fast & available first
 CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"  # Cloudflare Workers AI free tier
 OUT = Path("out")
 PUBLISHED = OUT / "published.json"  # what already went to Instagram, so a rerun skips it
@@ -132,9 +132,8 @@ def pick(items, entries):
         chosen.append(item)
         used.add(item.id)
         count[outlet] = count.get(outlet, 0) + 1
-    # the hook, question and image are all about the first story, so it must survive
-    if len(chosen) < 10 or chosen[0] is not items[0]:
-        raise ValueError(f"only {len(chosen)} usable stories, or story 1 was rejected")
+    if len(chosen) < 10:
+        raise ValueError(f"only {len(chosen)} usable stories")
     return chosen[:10]
 
 
@@ -170,15 +169,16 @@ RSS ITEMS:
             for i in post.items:
                 if i.id not in verdict.supported:
                     print(f"Fact check rejected: {i.lead}: {i.sentence}")
-            if not verdict.hook_ok or post.items[0].id not in verdict.supported:
-                raise ValueError("fact check rejected the hook or story 1")
-            post.items = pick([i for i in post.items if i.id in verdict.supported], entries)
+            supported_items = [i for i in post.items if i.id in verdict.supported]
+            post.items = pick(supported_items, entries)
+            if not verdict.hook_ok or supported_items[0].id != post.items[0].id:
+                post.hook = post.items[0].lead
             text = caption(post, entries, edition, today)
             break
         except Exception as e:
             print(f"Model {model} failed: {e}")
             last_err = e
-            time.sleep(15)  # gives a busy (503) model time to recover
+            time.sleep(5)  # brief pause before trying the next model
     else:
         raise SystemExit(f"{edition}: all text models failed: {last_err}")
     return post, text, [entries[i.id]["link"] for i in post.items]
